@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>台形補正ツール（4隅ドラッグ微調整）</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 1120px;
+      margin: 20px auto;
+      padding: 0 16px;
+      color: #1f2937;
+      background: #fff;
+    }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      background: #fff;
+      padding: 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      margin-bottom: 14px;
+    }
+    .panes {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 820px) {
+      .panes { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .panel h2 {
+      font-size: 14px;
+      margin: 0 0 8px;
+      color: #334155;
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      display: block;
+      background: #0f172a;
+      border-radius: 4px;
+      touch-action: none;
+    }
+    button {
+      padding: 6px 12px;
+      border: 1px solid #94a3b8;
+      border-radius: 6px;
+      background: #fff;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #0f172a;
+      color: #fff;
+      border-color: #0f172a;
+    }
+    .hint { font-size: 13px; color: #475569; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h1>台形補正ツール（4隅ドラッグ微調整）</h1>
+
+  <div class="toolbar">
+    <input type="file" id="fileInput" accept="image/*" />
+    <button id="resetQuadBtn" type="button">枠をリセット</button>
+    <button id="warpBtn" class="primary" type="button">台形補正を実行</button>
+    <button id="downloadBtn" type="button">補正画像を保存</button>
+  </div>
+
+  <div class="panes">
+    <div class="panel">
+      <h2>元画像（4隅の丸をドラッグ）</h2>
+      <canvas id="srcCanvas" width="600" height="400"></canvas>
+      <div class="hint">※ ピンの近くを掴んで動かすと、拡大ルーペで確認しながら調整できます。</div>
+    </div>
+    <div class="panel">
+      <h2>補正結果</h2>
+      <canvas id="dstCanvas" width="600" height="400"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const fileInput = document.getElementById("fileInput");
+    const resetQuadBtn = document.getElementById("resetQuadBtn");
+    const warpBtn = document.getElementById("warpBtn");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const srcCanvas = document.getElementById("srcCanvas");
+    const dstCanvas = document.getElementById("dstCanvas");
+    const srcCtx = srcCanvas.getContext("2d");
+    const dstCtx = dstCanvas.getContext("2d");
+
+    let img = new Image();
+    let scale = 1;
+    // 正規化座標 (0..1): [左上, 右上, 右下, 左下]
+    let quad = [
+      { x: 0.1, y: 0.1 },
+      { x: 0.9, y: 0.1 },
+      { x: 0.9, y: 0.9 },
+      { x: 0.1, y: 0.9 },
+    ];
+    let activeIdx = -1;
+    let pointerNorm = null;
+
+    function resetQuad() {
+      quad = [
+        { x: 0.08, y: 0.08 },
+        { x: 0.92, y: 0.08 },
+        { x: 0.92, y: 0.92 },
+        { x: 0.08, y: 0.92 },
+      ];
+      drawSource();
+    }
+
+    function drawSource() {
+      if (!img.width) return;
+      const maxW = 560;
+      scale = Math.min(1, maxW / img.width);
+      srcCanvas.width = Math.round(img.width * scale);
+      srcCanvas.height = Math.round(img.height * scale);
+
+      srcCtx.drawImage(img, 0, 0, srcCanvas.width, srcCanvas.height);
+
+      const pts = quad.map(p => ({ x: p.x * srcCanvas.width, y: p.y * srcCanvas.height }));
+
+      // 枠線と半透明マスク
+      srcCtx.save();
+      srcCtx.fillStyle = "rgba(15, 23, 42, 0.35)";
+      srcCtx.fillRect(0, 0, srcCanvas.width, srcCanvas.height);
+
+      srcCtx.beginPath();
+      srcCtx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < 4; i++) srcCtx.lineTo(pts[i].x, pts[i].y);
+      srcCtx.closePath();
+      srcCtx.clip();
+      srcCtx.drawImage(img, 0, 0, srcCanvas.width, srcCanvas.height);
+      srcCtx.restore();
+
+      srcCtx.strokeStyle = "#38bdf8";
+      srcCtx.lineWidth = 2.5;
+      srcCtx.beginPath();
+      srcCtx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < 4; i++) srcCtx.lineTo(pts[i].x, pts[i].y);
+      srcCtx.closePath();
+      srcCtx.stroke();
+
+      // 4隅ハンドル
+      pts.forEach((p, idx) => {
+        srcCtx.fillStyle = idx === activeIdx ? "#f97316" : "#ffffff";
+        srcCtx.strokeStyle = "#0f172a";
+        srcCtx.lineWidth = 2;
+        srcCtx.beginPath();
+        srcCtx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+        srcCtx.fill();
+        srcCtx.stroke();
+      });
+
+      // ドラッグ中の拡大ルーペ
+      if (activeIdx !== -1 && pointerNorm) {
+        const px = pointerNorm.x * img.width;
+        const py = pointerNorm.y * img.height;
+        const loupeSize = 110;
+        const crop = 48;
+        srcCtx.save();
+        srcCtx.fillStyle = "#0f172a";
+        srcCtx.fillRect(8, 8, loupeSize + 4, loupeSize + 4);
+        srcCtx.drawImage(
+          img,
+          px - crop / 2, py - crop / 2, crop, crop,
+          10, 10, loupeSize, loupeSize
+        );
+        srcCtx.strokeStyle = "#f97316";
+        srcCtx.strokeRect(10, 10, loupeSize, loupeSize);
+        srcCtx.restore();
+      }
+    }
+
+    function getNormPos(e) {
+      const rect = srcCanvas.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width);
+      const y = ((e.clientY - rect.top) / rect.height);
+      return {
+        x: Math.max(0, Math.min(1, x)),
+        y: Math.max(0, Math.min(1, y)),
+      };
+    }
+
+    srcCanvas.addEventListener("pointerdown", (e) => {
+      if (!img.width) return;
+      const pos = getNormPos(e);
+      const threshold = 0.04;
+      let best = -1;
+      let bestDist = threshold;
+      quad.forEach((p, i) => {
+        const d = Math.hypot(p.x - pos.x, p.y - pos.y);
+        if (d < bestDist) {
+          bestDist = d;
+          best = i;
+        }
+      });
+      if (best !== -1) {
+        activeIdx = best;
+        pointerNorm = pos;
+        srcCanvas.setPointerCapture(e.pointerId);
+        drawSource();
+      }
+    });
+
+    srcCanvas.addEventListener("pointermove", (e) => {
+      if (activeIdx === -1) return;
+      const pos = getNormPos(e);
+      quad[activeIdx] = pos;
+      pointerNorm = pos;
+      drawSource();
+    });
+
+    srcCanvas.addEventListener("pointerup", () => {
+      activeIdx = -1;
+      pointerNorm = null;
+      drawSource();
+    });
+
+    // 8元連立一次方程式（ガウス消去法）でホモグラフィ行列 H を求める
+    function solveHomography(srcPts, dstPts) {
+      const A = [];
+      const b = [];
+      for (let i = 0; i < 4; i++) {
+        const [x, y] = srcPts[i];
+        const [u, v] = dstPts[i];
+        A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+        b.push(u);
+        A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+        b.push(v);
+      }
+      const n = 8;
+      for (let i = 0; i < n; i++) A[i].push(b[i]);
+
+      for (let col = 0; col < n; col++) {
+        let pivot = col;
+        for (let row = col + 1; row < n; row++) {
+          if (Math.abs(A[row][col]) > Math.abs(A[pivot][col])) pivot = row;
+        }
+        [A[col], A[pivot]] = [A[pivot], A[col]];
+        const div = A[col][col] || 1e-12;
+        for (let k = col; k <= n; k++) A[col][k] /= div;
+        for (let row = 0; row < n; row++) {
+          if (row === col) continue;
+          const factor = A[row][col];
+          for (let k = col; k <= n; k++) A[row][k] -= factor * A[col][k];
+        }
+      }
+      const h = A.map(row => row[n]);
+      return [
+        [h[0], h[1], h[2]],
+        [h[3], h[4], h[5]],
+        [h[6], h[7], 1],
+      ];
+    }
+
+    function warpPerspective() {
+      if (!img.width) return;
+      const pts = quad.map(p => [p.x * img.width, p.y * img.height]);
+      const [tl, tr, br, bl] = pts;
+
+      const outW = Math.max(100, Math.round(Math.max(
+        Math.hypot(br[0] - bl[0], br[1] - bl[1]),
+        Math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+      )));
+      const outH = Math.max(100, Math.round(Math.max(
+        Math.hypot(tr[0] - br[0], tr[1] - br[1]),
+        Math.hypot(tl[0] - bl[0], tl[1] - bl[1])
+      )));
+
+      // 出力 -> 入力の逆変換行列を計算（バイリニア補間）
+      const dstCorners = [[0, 0], [outW - 1, 0], [outW - 1, outH - 1], [0, outH - 1]];
+      const Hinv = solveHomography(dstCorners, pts);
+
+      const off = document.createElement("canvas");
+      off.width = img.width;
+      off.height = img.height;
+      const offCtx = off.getContext("2d");
+      offCtx.drawImage(img, 0, 0);
+      const srcData = offCtx.getImageData(0, 0, img.width, img.height).data;
+
+      dstCanvas.width = outW;
+      dstCanvas.height = outH;
+      const dstImg = dstCtx.createImageData(outW, outH);
+      const dstData = dstImg.data;
+
+      for (let v = 0; v < outH; v++) {
+        for (let u = 0; u < outW; u++) {
+          const w = Hinv[2][0] * u + Hinv[2][1] * v + Hinv[2][2];
+          const sx = (Hinv[0][0] * u + Hinv[0][1] * v + Hinv[0][2]) / w;
+          const sy = (Hinv[1][0] * u + Hinv[1][1] * v + Hinv[1][2]) / w;
+
+          const di = (v * outW + u) * 4;
+          if (sx < 0 || sy < 0 || sx >= img.width - 1 || sy >= img.height - 1) {
+            dstData[di + 3] = 0;
+            continue;
+          }
+          const x0 = Math.floor(sx), y0 = Math.floor(sy);
+          const dx = sx - x0, dy = sy - y0;
+
+          for (let c = 0; c < 3; c++) {
+            const i00 = (y0 * img.width + x0) * 4 + c;
+            const i10 = i00 + 4;
+            const i01 = i00 + img.width * 4;
+            const i11 = i01 + 4;
+            const val =
+              srcData[i00] * (1 - dx) * (1 - dy) +
+              srcData[i10] * dx * (1 - dy) +
+              srcData[i01] * (1 - dx) * dy +
+              srcData[i11] * dx * dy;
+            dstData[di + c] = Math.round(val);
+          }
+          dstData[di + 3] = 255;
+        }
+      }
+      dstCtx.putImageData(dstImg, 0, 0);
+    }
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        img = new Image();
+        img.onload = () => {
+          resetQuad();
+          dstCtx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    resetQuadBtn.addEventListener("click", resetQuad);
+    warpBtn.addEventListener("click", warpPerspective);
+    downloadBtn.addEventListener("click", () => {
+      const a = document.createElement("a");
+      a.download = "deskewed.png";
+      a.href = dstCanvas.toDataURL("image/png");
+      a.click();
+    });
+  </script>
+</body>
+</html>
